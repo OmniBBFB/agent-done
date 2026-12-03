@@ -119,6 +119,7 @@ func TestPreAdapterSQLiteSchemaAndCompletionReplay(t *testing.T) {
 	}
 	defer db.Close()
 	if _, err := db.Exec(schema+`
+		DROP TABLE later_queue;
 		INSERT INTO sessions(id,turn_id,phase,updated) VALUES ('thread','old','done',0);
 		INSERT INTO views(connection,session,window_id,active) VALUES ('tui','thread',42,1);
 		INSERT INTO seen(key,created) VALUES ('["thread", "old", "complete"]',?);`, now()); err != nil {

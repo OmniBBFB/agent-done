@@ -127,7 +127,9 @@ func niriSnapshot(ctx context.Context) (Observation, error) {
 			return Observation{}, err
 		}
 	}
-	return niriObservation(indexWindows(windows), indexWorkspaces(workspaces)), nil
+	desktop := niriObservation(indexWindows(windows), indexWorkspaces(workspaces))
+	desktop.snapshotOnly = true
+	return desktop, nil
 }
 
 func niriFocus(ctx context.Context, id int64) error {

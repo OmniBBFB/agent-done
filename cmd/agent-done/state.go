@@ -16,11 +16,13 @@ import (
 var schema string
 
 type State struct {
-	db           *sql.DB
-	desktop      Observation
-	windows      map[int64]Window
-	connected    bool
-	desktopError string
+	db                *sql.DB
+	desktop           Observation
+	windows           map[int64]Window
+	connected         bool
+	desktopError      string
+	lastObservedFocus *int64
+	focusObserved     bool
 }
 
 func openState(path, backend string) (*State, error) {
@@ -149,6 +151,9 @@ func unbind(tx *sql.Tx, connection string) error {
 			continue
 		}
 		if err := execSQL(tx, "UPDATE sessions SET pending=0,phase='idle' WHERE id=?", sid); err != nil {
+			return err
+		}
+		if err := execSQL(tx, "DELETE FROM later_queue WHERE session=?", sid); err != nil {
 			return err
 		}
 		if err := execSQL(tx, "DELETE FROM requests WHERE session=?", sid); err != nil {
@@ -317,6 +322,9 @@ func (s *State) turnEvent(tx *sql.Tx, r Request) error {
 		if err != nil || inserted == 0 {
 			return err
 		}
+		if err := execSQL(tx, "DELETE FROM later_queue WHERE session=?", r.Session); err != nil {
+			return err
+		}
 		if err := execSQL(tx, "UPDATE sessions SET turn_id=?,updated=? WHERE id=?", r.Turn, now(), r.Session); err != nil {
 			return err
 		}
@@ -327,60 +335,68 @@ func (s *State) turnEvent(tx *sql.Tx, r Request) error {
 
 func (s *State) apply(r Request) error {
 	return withTransaction(s.db, func(tx *sql.Tx) error {
-		switch r.Op {
-		case "bind":
-			return s.bind(tx, r)
-		case "unbind":
-			return unbind(tx, r.Connection)
-		case "deactivate":
-			return execSQL(tx, "UPDATE views SET active=0 WHERE connection=? AND session=?", r.Connection, r.Session)
-		case "running", "complete", "request_open":
-			return s.turnEvent(tx, r)
-		case "request_close":
-			if err := execSQL(tx, "DELETE FROM requests WHERE session=? AND key=?", r.Session, r.Key); err != nil {
-				return err
-			}
-			return waitingPhase(tx, r.Session)
-		case "title":
-			return execSQL(tx, "UPDATE sessions SET title=? WHERE id=?", shorten(r.Title, 512), r.Session)
-		case "remove":
-			for _, query := range []string{"DELETE FROM views WHERE session=?", "DELETE FROM requests WHERE session=?", "DELETE FROM sessions WHERE id=?"} {
-				if err := execSQL(tx, query, r.Session); err != nil {
-					return err
-				}
-			}
-			return nil
-		case "ack":
-			return ack(tx, r.Session)
-		case "hook":
-			if r.Event == nil {
-				return errors.New("missing hook event")
-			}
-			event := r.Event
-			if err := execSQL(tx, "INSERT INTO hooks(session,event,turn_id,created) VALUES (?,?,?,?)", event.Session, event.Name, event.Turn, now()); err != nil {
-				return err
-			}
-			if err := execSQL(tx, "DELETE FROM hooks WHERE id NOT IN (SELECT id FROM hooks ORDER BY id DESC LIMIT 2000)"); err != nil {
-				return err
-			}
-			switch event.Name {
-			case "UserPromptSubmit":
-				return s.turnEvent(tx, Request{Op: "running", Session: event.Session, Turn: event.Turn})
-			case "Interrupt":
-				return s.turnEvent(tx, Request{Op: "interrupt", Session: event.Session, Turn: event.Turn})
-			}
-			return nil
-		default:
-			return fmt.Errorf("unknown operation %q", r.Op)
+		if err := s.applyEvent(tx, r); err != nil || !s.connected {
+			return err
 		}
+		return promoteLater(tx, s.desktop, s.windows)
 	})
 }
 
-func (s *State) observe(desktop Observation) error {
-	windows := make(map[int64]Window, len(desktop.Windows))
-	for _, window := range desktop.Windows {
-		windows[window.ID] = window
+func (s *State) applyEvent(tx *sql.Tx, r Request) error {
+	switch r.Op {
+	case "bind":
+		return s.bind(tx, r)
+	case "unbind":
+		return unbind(tx, r.Connection)
+	case "deactivate":
+		return execSQL(tx, "UPDATE views SET active=0 WHERE connection=? AND session=?", r.Connection, r.Session)
+	case "running", "complete", "request_open":
+		return s.turnEvent(tx, r)
+	case "request_close":
+		if err := execSQL(tx, "DELETE FROM requests WHERE session=? AND key=?", r.Session, r.Key); err != nil {
+			return err
+		}
+		return waitingPhase(tx, r.Session)
+	case "title":
+		return execSQL(tx, "UPDATE sessions SET title=? WHERE id=?", shorten(r.Title, 512), r.Session)
+	case "remove":
+		for _, query := range []string{"DELETE FROM views WHERE session=?", "DELETE FROM requests WHERE session=?",
+			"DELETE FROM later_queue WHERE session=?", "DELETE FROM sessions WHERE id=?"} {
+			if err := execSQL(tx, query, r.Session); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "ack":
+		if err := execSQL(tx, "DELETE FROM later_queue WHERE promoted=1 AND (?='' OR session=?)", r.Session, r.Session); err != nil {
+			return err
+		}
+		return ack(tx, r.Session)
+	case "hook":
+		if r.Event == nil {
+			return errors.New("missing hook event")
+		}
+		event := r.Event
+		if err := execSQL(tx, "INSERT INTO hooks(session,event,turn_id,created) VALUES (?,?,?,?)", event.Session, event.Name, event.Turn, now()); err != nil {
+			return err
+		}
+		if err := execSQL(tx, "DELETE FROM hooks WHERE id NOT IN (SELECT id FROM hooks ORDER BY id DESC LIMIT 2000)"); err != nil {
+			return err
+		}
+		switch event.Name {
+		case "UserPromptSubmit":
+			return s.turnEvent(tx, Request{Op: "running", Session: event.Session, Turn: event.Turn})
+		case "Interrupt":
+			return s.turnEvent(tx, Request{Op: "interrupt", Session: event.Session, Turn: event.Turn})
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown operation %q", r.Op)
 	}
+}
+
+func (s *State) observe(desktop Observation) error {
+	windows := indexDesktopWindows(desktop)
 	err := withTransaction(s.db, func(tx *sql.Tx) error {
 		rows, err := tx.Query("SELECT connection,window_id,window_pid,window_start FROM views WHERE backend=? AND active=1 AND window_id IS NOT NULL", desktop.Backend)
 		if err != nil {
@@ -414,14 +430,24 @@ func (s *State) observe(desktop Observation) error {
 			if err := execSQL(tx, "UPDATE sessions SET pending=0 WHERE id"+visible, *desktop.Focused, desktop.Backend); err != nil {
 				return err
 			}
-			return execSQL(tx, "UPDATE requests SET unread=0 WHERE session"+visible, *desktop.Focused, desktop.Backend)
+			if err := execSQL(tx, "UPDATE requests SET unread=0 WHERE session"+visible, *desktop.Focused, desktop.Backend); err != nil {
+				return err
+			}
 		}
-		return nil
+		if !desktop.snapshotOnly {
+			if err := observeLaterFocus(tx, desktop, s.lastObservedFocus, !s.focusObserved); err != nil {
+				return err
+			}
+		}
+		return promoteLater(tx, desktop, windows)
 	})
 	if err != nil {
 		return err
 	}
 	s.desktop, s.windows, s.connected, s.desktopError = desktop, windows, true, ""
+	if !desktop.snapshotOnly {
+		s.lastObservedFocus, s.focusObserved = desktop.Focused, true
+	}
 	return nil
 }
 
@@ -458,6 +484,9 @@ func (s *State) prune() (bool, error) {
 			}
 		}
 		changed = len(stale) != 0
+		if changed && s.connected {
+			return promoteLater(tx, s.desktop, s.windows)
+		}
 		return nil
 	})
 	return changed, err
@@ -465,33 +494,59 @@ func (s *State) prune() (bool, error) {
 
 func (s *State) snapshot() (*Snapshot, error) {
 	result := &Snapshot{
-		Sessions: []Session{}, DesktopBackend: s.desktop.Backend, DesktopConnected: s.connected,
+		DesktopBackend: s.desktop.Backend, DesktopConnected: s.connected,
 		DesktopError: s.desktopError, NiriConnected: s.connected && s.desktop.Backend == "niri", FocusedWindow: s.desktop.Focused,
 	}
-	rows, err := s.db.Query("SELECT id,title,cwd,phase,turn_id,pending,reason,updated FROM sessions WHERE id IN (SELECT session FROM views) ORDER BY updated DESC")
+	sessions, err := readSessions(s.db, s.desktop.Backend, s.windows)
+	if err != nil {
+		return nil, err
+	}
+	result.Sessions = sessions
+	for _, session := range sessions {
+		if session.Pending {
+			result.PendingCount++
+		}
+		if session.Later != nil && !session.Later.Promoted {
+			result.LaterCount++
+		}
+	}
+	return result, nil
+}
+
+func readSessions(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, backend string, windows map[int64]Window) ([]Session, error) {
+	rows, err := db.Query(`SELECT id,title,cwd,phase,turn_id,pending,reason,updated,sequence,COALESCE(promoted,0)
+		FROM sessions LEFT JOIN later_queue ON later_queue.session=sessions.id
+		WHERE id IN (SELECT session FROM views) ORDER BY updated DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	sessions := []Session{}
 	byID := map[string]int{}
 	for rows.Next() {
 		session := Session{Views: []View{}}
-		err := rows.Scan(&session.ID, &session.Title, &session.CWD, &session.Phase, &session.TurnID, &session.Pending, &session.Reason, &session.Updated)
+		var sequence sql.NullInt64
+		var promoted bool
+		err := rows.Scan(&session.ID, &session.Title, &session.CWD, &session.Phase, &session.TurnID,
+			&session.Pending, &session.Reason, &session.Updated, &sequence, &promoted)
 		if err != nil {
 			return nil, err
 		}
-		if session.Pending {
-			result.PendingCount++
+		if sequence.Valid {
+			session.Later = &LaterEntry{Sequence: sequence.Int64, Promoted: promoted}
+			session.Pending, session.Reason = promoted, "later"
 		}
-		byID[session.ID] = len(result.Sessions)
-		result.Sessions = append(result.Sessions, session)
+		byID[session.ID] = len(sessions)
+		sessions = append(sessions, session)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	rows.Close()
 
-	views, err := s.db.Query(`SELECT connection,session,CASE WHEN typeof(window_id)='integer' THEN window_id END,
+	views, err := db.Query(`SELECT connection,session,CASE WHEN typeof(window_id)='integer' THEN window_id END,
 		COALESCE(pid,0),COALESCE(start_ticks,''),COALESCE(owner_pid,0),COALESCE(owner_start_ticks,''),
 		active,backend,COALESCE(window_pid,0),COALESCE(window_start,'') FROM views`)
 	if err != nil {
@@ -504,14 +559,14 @@ func (s *State) snapshot() (*Snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		if view.Backend == s.desktop.Backend && view.WindowID != nil {
-			view.Position = s.windows[*view.WindowID].Position
+		if view.Backend == backend && view.WindowID != nil {
+			view.Position = windows[*view.WindowID].Position
 		}
 		if index, ok := byID[view.Session]; ok {
-			result.Sessions[index].Views = append(result.Sessions[index].Views, view)
+			sessions[index].Views = append(sessions[index].Views, view)
 		}
 	}
-	return result, views.Err()
+	return sessions, views.Err()
 }
 
 func (s *State) diagnostics() (*[]HookRecord, error) {

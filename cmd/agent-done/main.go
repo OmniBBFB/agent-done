@@ -62,10 +62,15 @@ func statusAndAck(command string, args []string) error {
 		return printJSON(snapshot)
 	}
 	fmt.Printf("待处理 %d 个会话\n", snapshot.PendingCount)
+	if snapshot.LaterCount > 0 {
+		fmt.Printf("稍后查看 %d 个会话\n", snapshot.LaterCount)
+	}
 	for _, session := range snapshot.Sessions {
 		mark := " "
 		if session.Pending {
 			mark = "*"
+		} else if session.Later != nil {
+			mark = "L"
 		}
 		fmt.Printf("%s %s  %s  %s\n", mark, session.ID, session.Phase, sessionTitle(session))
 	}
@@ -97,6 +102,13 @@ func jump() error {
 	}
 	sessions := response.Snapshot.Sessions
 	sort.Slice(sessions, func(i, j int) bool {
+		first, second := sessions[i].Later, sessions[j].Later
+		if first != nil && second != nil {
+			return first.Sequence < second.Sequence
+		}
+		if first != nil || second != nil {
+			return first != nil
+		}
 		if sessions[i].Updated == sessions[j].Updated {
 			return sessions[i].ID < sessions[j].ID
 		}
@@ -108,8 +120,7 @@ func jump() error {
 		}
 		views := make([]View, 0, len(session.Views))
 		for _, view := range session.Views {
-			if !view.Active || view.Backend != response.Snapshot.DesktopBackend || view.WindowID == nil ||
-				!sameProcess(view.PID, view.StartTicks) || !sameProcess(view.OwnerPID, view.OwnerStart) {
+			if !jumpableView(view, response.Snapshot.DesktopBackend, response.Snapshot.FocusedWindow) {
 				continue
 			}
 			views = append(views, view)
@@ -140,6 +151,14 @@ func jump() error {
 	return nil
 }
 
+func later() error {
+	response, err := localRequest(Request{Op: "later"}, 10*time.Second)
+	if err == nil && response.Marked != nil && *response.Marked {
+		fmt.Println("已加入稍后查看")
+	}
+	return err
+}
+
 func sessionTitle(session Session) string {
 	if session.Title != "" {
 		return session.Title
@@ -157,9 +176,9 @@ type WaybarUpdate struct {
 }
 
 func renderWaybar(s *Snapshot) WaybarUpdate {
-	reasons := map[string]string{"done": "已完成", "approval": "待授权", "question": "待回答", "error": "执行失败"}
+	reasons := map[string]string{"done": "已完成", "approval": "待授权", "question": "待回答", "error": "执行失败", "later": "稍后查看"}
 	lines := []string{"没有本地待处理会话"}
-	ssh, running, pending := 0, 0, 0
+	ssh, running, pending, deferred := 0, 0, 0, 0
 	for _, session := range s.Sessions {
 		if isSSHSession(session) {
 			ssh++
@@ -168,10 +187,14 @@ func renderWaybar(s *Snapshot) WaybarUpdate {
 		if session.Phase == "running" {
 			running++
 		}
-		if !session.Pending {
+		switch {
+		case session.Pending:
+			pending++
+		case session.Later != nil:
+			deferred++
+		default:
 			continue
 		}
-		pending++
 		title := shorten(strings.Join(strings.Fields(sessionTitle(session)), " "), 100)
 		reason := reasons[session.Reason]
 		if reason == "" {
@@ -210,6 +233,10 @@ func renderWaybar(s *Snapshot) WaybarUpdate {
 		lines[0] = fmt.Sprintf("待处理 %d 个本地 Codex 会话", pending)
 		class[0] = "pending"
 	}
+	text := fmt.Sprintf("AGENT: %d (LOCAL: %d, SSH: %d), RUNNING: %d, DONE: %d", len(s.Sessions), len(s.Sessions)-ssh, ssh, running, pending)
+	if deferred > 0 {
+		text += fmt.Sprintf(", LATER: %d", deferred)
+	}
 	if !s.DesktopConnected {
 		lines = append(lines, "niri 连接中，位置和查看状态稍后更新")
 		class = append(class, "disconnected")
@@ -217,7 +244,7 @@ func renderWaybar(s *Snapshot) WaybarUpdate {
 	// Waybar interprets Pango markup in tooltips.
 	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
 	return WaybarUpdate{
-		Text:    fmt.Sprintf("AGENT: %d (LOCAL: %d, SSH: %d), RUNNING: %d, DONE: %d", len(s.Sessions), len(s.Sessions)-ssh, ssh, running, pending),
+		Text:    text,
 		Tooltip: escape.Replace(strings.Join(lines, "\n")),
 		Class:   class,
 	}
@@ -275,7 +302,7 @@ func waybar(ctx context.Context) error {
 }
 
 func usage() {
-	fmt.Println("用法: agent-done {codex|serve|waybar|jump|status|ack|doctor|install|remote}")
+	fmt.Println("用法: agent-done {codex|serve|waybar|jump|later|status|ack|doctor|install|remote}")
 }
 
 func main() {
@@ -297,7 +324,7 @@ func main() {
 		return
 	}
 	switch args[0] {
-	case "serve", "waybar", "jump", "doctor", "install":
+	case "serve", "waybar", "jump", "later", "doctor", "install":
 		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 			fmt.Println("用法: agent-done " + args[0])
 			return
@@ -329,6 +356,8 @@ func main() {
 		cancel()
 	case "jump":
 		err = jump()
+	case "later":
+		err = later()
 	case "doctor":
 		err = doctor()
 	case "status", "ack":

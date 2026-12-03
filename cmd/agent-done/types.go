@@ -30,6 +30,10 @@ type Observation struct {
 	Backend string   `json:"backend"`
 	Windows []Window `json:"windows"`
 	Focused *int64   `json:"focused"`
+
+	// niri snapshots can arrive ahead of earlier events. Only the event stream
+	// advances the Later focus lifecycle on niri.
+	snapshotOnly bool
 }
 
 type View struct {
@@ -40,21 +44,28 @@ type View struct {
 	Position   *Position `json:"position"`
 }
 
+type LaterEntry struct {
+	Sequence int64 `json:"sequence"`
+	Promoted bool  `json:"promoted"`
+}
+
 type Session struct {
-	ID      string  `json:"id"`
-	Title   string  `json:"title"`
-	CWD     string  `json:"cwd"`
-	Phase   string  `json:"phase"`
-	TurnID  string  `json:"turn_id"`
-	Pending bool    `json:"pending"`
-	Reason  string  `json:"reason"`
-	Updated float64 `json:"updated"`
-	Views   []View  `json:"views"`
+	ID      string      `json:"id"`
+	Title   string      `json:"title"`
+	CWD     string      `json:"cwd"`
+	Phase   string      `json:"phase"`
+	TurnID  string      `json:"turn_id"`
+	Pending bool        `json:"pending"`
+	Reason  string      `json:"reason"`
+	Updated float64     `json:"updated"`
+	Views   []View      `json:"views"`
+	Later   *LaterEntry `json:"later,omitempty"`
 }
 
 type Snapshot struct {
 	Sessions         []Session `json:"sessions"`
 	PendingCount     int       `json:"pending_count"`
+	LaterCount       int       `json:"later_count"`
 	DesktopBackend   string    `json:"desktop_backend"`
 	DesktopConnected bool      `json:"desktop_connected"`
 	DesktopError     string    `json:"desktop_error"`
@@ -102,6 +113,7 @@ type Response struct {
 	Desktop           *Observation  `json:"desktop,omitempty"`
 	Identity          *Identity     `json:"identity,omitempty"`
 	Requested         *bool         `json:"requested,omitempty"`
+	Marked            *bool         `json:"marked,omitempty"`
 	Hooks             *[]HookRecord `json:"hooks,omitempty"`
 	Subscribers       *int          `json:"subscribers,omitempty"`
 	ServiceExecutable string        `json:"service_executable,omitempty"`

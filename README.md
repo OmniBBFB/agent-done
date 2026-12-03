@@ -26,13 +26,16 @@ pkill -USR2 -x waybar
 
 安装器将 `~/.local/bin/agent-done` 链接到构建出的二进制，写入 systemd 用户服务，并更新 Waybar 的配置和样式。请保留仓库和 `dist/agent-done`。安装输出的 `backup` 字段指向原配置的备份目录，其中保留了 Waybar 配置原文。下文假设 `~/.local/bin` 已加入 `PATH`，也可以直接使用 `~/.local/bin/agent-done`。
 
-### 2. 绑定跳转快捷键
+### 2. 绑定跳转和稍后查看快捷键
 
-将下面的配置加入 niri 配置文件的现有 `binds` 块，把示例路径换成 `~/.local/bin/agent-done` 对应的绝对路径。如已占用 **Mod+N**，可选择其他按键。 [niri 快捷键配置](https://niri-wm.github.io/niri/Configuration:-Key-Bindings.html)
+将下面的配置加入 niri 配置文件的现有 `binds` 块，把示例路径换成 `~/.local/bin/agent-done` 对应的绝对路径。示例使用 **Mod+N** 和 **Mod+M**，可按需调整。 [niri 快捷键配置](https://niri-wm.github.io/niri/Configuration:-Key-Bindings.html)
 
 ```kdl
 Mod+N repeat=false hotkey-overlay-title="查看待介入的 Codex 会话" {
     spawn "/home/<user>/.local/bin/agent-done" "jump";
+}
+Mod+M repeat=false hotkey-overlay-title="稍后查看当前 Codex 会话" {
+    spawn "/home/<user>/.local/bin/agent-done" "later";
 }
 ```
 
@@ -53,10 +56,13 @@ agent-done codex
 | 恢复已有会话 | `agent-done codex resume <会话 ID>` |
 | 查看会话状态 | `agent-done status` |
 | 跳到最早待查看的会话 | `agent-done jump` |
+| 将当前窗口的会话留到稍后查看 | `agent-done later` |
 | 手动清除提醒 | `agent-done ack` 或 `agent-done ack --session <会话 ID>` |
 | 检查服务及桌面后端连接 | `agent-done doctor` |
 
 通过 `agent-done codex` 启动或恢复的会话才会登记，SSH 登录后也可以使用这个入口。已有的普通 Codex 会话可以先退出，再用上表命令恢复。有关联窗口的会话在窗口聚焦时自动清除提醒。无关联窗口的会话仍计入提醒，可以用 `agent-done ack --session <会话 ID>` 确认。
+
+聚焦窗口唯一关联到一个活跃的 Codex 会话，且还有可跳转的 Done 项时，按 **Mod+M** 将当前会话加入 Later。Waybar 会显示 `LATER` 数量。重复按键保留原顺位。可跳转的 Done 项处理完后，Later 按标记顺序整批转入 Done，从 **Mod+N** 继续查看。离开窗口后手动切回也会清除对应标记。新出现的审批或提问会恢复普通提醒。
 
 如果启动时提示提醒不可用，Codex 会照常启动。可用 `journalctl --user -u agent-done.service` 查看服务日志，修复后用包装命令重新启动或恢复该会话。
 

@@ -119,6 +119,20 @@ func (s *Service) desktopRequest(ctx context.Context, r Request) (Response, erro
 	}
 	result := Response{OK: true}
 	switch r.Op {
+	case "later":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		marked, err := s.state.markLater(desktop)
+		result.Marked = &marked
+		if err != nil || !marked {
+			return result, err
+		}
+		snapshot, err := s.state.snapshot()
+		if err != nil {
+			return Response{}, err
+		}
+		s.publish(snapshot)
+		return result, nil
 	case "desktop_status":
 		if err := s.observe(desktop); err != nil {
 			return Response{}, err
@@ -160,7 +174,7 @@ func (s *Service) notifyRemote() {
 
 func (s *Service) dispatch(ctx context.Context, r Request) (Response, error) {
 	switch r.Op {
-	case "identify", "desktop_status", "focus":
+	case "identify", "desktop_status", "focus", "later":
 		return s.desktopRequest(ctx, r)
 	}
 	s.mu.Lock()
