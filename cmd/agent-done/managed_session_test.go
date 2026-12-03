@@ -129,18 +129,27 @@ func TestPhoneCreatesOneManagedSessionInWorkstationHome(t *testing.T) {
 		"session_id": "created-thread", "enabled": true,
 		"idempotency_key": remote.NewID(), "expires_at_ms": time.Now().Add(time.Minute).UnixMilli(),
 	}
+	enableAll := map[string]any{
+		"session_id": "created-thread", "enabled": true, "scope": "all",
+		"idempotency_key": remote.NewID(), "expires_at_ms": time.Now().Add(time.Minute).UnixMilli(),
+	}
 	disable := map[string]any{
 		"session_id": "created-thread", "enabled": false,
 		"idempotency_key": remote.NewID(), "expires_at_ms": time.Now().Add(time.Minute).UnixMilli(),
 	}
-	for _, intent := range []map[string]any{enable, disable, enable} {
-		result, problem := call(controller, "sessions.auto_approve.set", intent)
-		if problem != nil || result["enabled"] != intent["enabled"] {
+	for _, step := range []struct {
+		intent map[string]any
+		scope  string
+	}{
+		{enable, "commands"}, {enableAll, "all"}, {disable, "off"}, {enableAll, "all"},
+	} {
+		result, problem := call(controller, "sessions.auto_approve.set", step.intent)
+		if problem != nil || result["enabled"] != step.intent["enabled"] || result["scope"] != step.scope {
 			t.Fatalf("mode change = %v, %v", result, problem)
 		}
 	}
 	result, problem := call(controller, "sessions.auto_approve.get", map[string]any{"session_id": "created-thread"})
-	if problem != nil || result["enabled"] != false {
+	if problem != nil || result["enabled"] != false || result["scope"] != "off" {
 		t.Fatalf("replayed enable changed the live mode: %v, %v", result, problem)
 	}
 	page, err := catalog.Sessions(ctx, "", 20)

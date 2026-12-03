@@ -15,7 +15,7 @@ struct SessionDetailView: View {
     @State private var checkingMessage = false
     @State private var historyLoad = UUID()
     @State private var sentMessage = UUID()
-    @State private var autoApprove: Bool?
+    @State private var autoApprove: AutoApproveOutcome?
     @State private var updatingApproval = false
     @State private var confirmsAutoApprove = false
     @FocusState private var composing: Bool
@@ -103,7 +103,11 @@ struct SessionDetailView: View {
         .confirmationDialog("开启自动审批？", isPresented: $confirmsAutoApprove, titleVisibility: .visible) {
             Button("开启") { Task { await updateAutoApprove(true) } }
         } message: {
-            Text("此会话后续可批准的命令请求会自动获得一次性批准。已待处理的请求仍需手动处理。")
+            if autoApprove?.scope != nil {
+                Text("此会话之后的命令、网络访问和文件修改会自动获得一次性批准。已在等待的请求和 Codex 要求人工确认的操作仍需手动处理。")
+            } else {
+                Text("此会话之后可批准的命令会自动获得一次性批准。已在等待的请求仍需手动处理。")
+            }
         }
     }
 
@@ -113,8 +117,11 @@ struct SessionDetailView: View {
             autoApprove = nil
             return
         }
-        let enabled = try? await remote.autoApprove(for: sessionID)
-        if !Task.isCancelled && approvalAvailable && !updatingApproval { autoApprove = enabled }
+        let current = store.generation
+        let status = try? await remote.autoApprove(for: sessionID)
+        if !Task.isCancelled && current == store.generation && approvalAvailable && !updatingApproval {
+            autoApprove = status
+        }
     }
 
     private func updateAutoApprove(_ enabled: Bool) async {
@@ -123,7 +130,8 @@ struct SessionDetailView: View {
         updatingApproval = true
         defer { updatingApproval = false }
         do {
-            let result = try await remote.autoApprove(for: sessionID, enabled: enabled)
+            let result = try await remote.autoApprove(for: sessionID, enabled: enabled,
+                                                      includeNetworkAndFiles: autoApprove?.scope != nil)
             if current == store.generation { autoApprove = result }
         } catch {
             let confirmed = try? await remote.autoApprove(for: sessionID)
@@ -151,11 +159,12 @@ struct SessionDetailView: View {
             }
             StatusLabel(status: session.status, palette: palette)
             if approvalAvailable {
-                if let autoApprove {
-                    Toggle("自动审批", isOn: Binding(get: { autoApprove }, set: { enabled in
-                        if enabled { confirmsAutoApprove = true }
-                        else { Task { await updateAutoApprove(false) } }
-                    }))
+                if let autoApprove, let enabled = autoApprove.enabled {
+                    Toggle(autoApprove.scope == "commands" ? "自动审批（仅命令）" : "自动审批",
+                           isOn: Binding(get: { enabled }, set: { enabled in
+                               if enabled { confirmsAutoApprove = true }
+                               else { Task { await updateAutoApprove(false) } }
+                           }))
                     .disabled(updatingApproval)
                 } else {
                     Button("查询自动审批状态") { Task { await loadAutoApprove() } }
@@ -359,6 +368,9 @@ struct InteractionCard: View {
     @State private var answers: [String: String] = [:]
     @State private var approving = false
     @State private var confirmation = false
+    @State private var fullAction: String?
+    @State private var loadingAction = false
+    @State private var actionUnavailable = false
 
     private var online: Bool {
         store.workstations.contains { $0.id == session.workstationID && $0.isOnline }
@@ -408,7 +420,7 @@ struct InteractionCard: View {
                 if let reason = prompt.reason { Text(reason).foregroundStyle(palette.muted) }
             }
             .padding(.vertical, 5)
-            if let action = prompt.action {
+            if let action = fullAction ?? prompt.action {
                 VStack(alignment: .leading, spacing: 8) {
                     if let directory = prompt.directory {
                         Label(directory, systemImage: "folder")
@@ -418,6 +430,18 @@ struct InteractionCard: View {
                     Text(action)
                         .font(.body.monospaced())
                         .textSelection(.enabled)
+                    if prompt.hasMore && fullAction == nil {
+                        Button(loadingAction ? "正在加载…" : "查看完整内容") {
+                            Task { await loadApprovalText() }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!online || loadingAction)
+                        if actionUnavailable {
+                            Text("暂时无法加载完整内容，请重试。")
+                                .font(.footnote)
+                                .foregroundStyle(palette.muted)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
@@ -427,7 +451,7 @@ struct InteractionCard: View {
             }
             if allowsReply {
                 if !prompt.canApprove {
-                    Text("审批明细不足，无法允许执行。").foregroundStyle(palette.muted)
+                    Text("此请求无法从手机允许。").foregroundStyle(palette.muted)
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) { approvalActions(canApprove: prompt.canApprove) }
@@ -441,6 +465,18 @@ struct InteractionCard: View {
                     }
                 }
             }
+        }
+    }
+
+    private func loadApprovalText() async {
+        guard !loadingAction, let remote = store.remote else { return }
+        loadingAction = true
+        actionUnavailable = false
+        defer { loadingAction = false }
+        do {
+            fullAction = try await remote.approvalText(session: session.id, interaction: interaction.id)
+        } catch {
+            actionUnavailable = true
         }
     }
 

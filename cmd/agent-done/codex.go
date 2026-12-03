@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/OmniBBFB/agent-done/internal/remote"
 	"github.com/gorilla/websocket"
 )
 
@@ -116,12 +117,12 @@ type Observer struct {
 	clientRequests map[string]RPCContext
 	serverRequests map[string]string
 	sessions       map[string]bool
-	autoApprove    map[string]bool
+	autoApprove    map[string]remote.AutoApproveMode
 }
 
 func newObserver(identity func() Identity, emit func(Request)) *Observer {
 	return &Observer{connection: connectionID(), command: hookCommand(), identity: identity, emit: emit,
-		clientRequests: map[string]RPCContext{}, serverRequests: map[string]string{}, sessions: map[string]bool{}, autoApprove: map[string]bool{}}
+		clientRequests: map[string]RPCContext{}, serverRequests: map[string]string{}, sessions: map[string]bool{}, autoApprove: map[string]remote.AutoApproveMode{}}
 }
 
 func (o *Observer) client(message map[string]any) bool {

@@ -133,6 +133,22 @@ func (h Handler) dispatch(ctx context.Context, peer, method string, params json.
 	case "workstation.capabilities":
 		return map[string]bool{"can_create_session": h.Controls != nil && h.Ledger != nil}, nil
 
+	case "interaction.approval_text":
+		if h.Controls == nil {
+			return nil, &Problem{Code: "unavailable"}
+		}
+		var input struct {
+			Session string `json:"session_id"`
+			Target  string `json:"interaction_id"`
+			Offset  int    `json:"offset"`
+		}
+		if json.Unmarshal(params, &input) != nil || input.Session == "" || len(input.Session) > 256 ||
+			!uuid.MatchString(input.Target) || input.Offset < 0 {
+			return nil, &Problem{Code: "invalid_request"}
+		}
+		page, err := h.Controls.ApprovalText(ctx, input.Session, input.Target, input.Offset)
+		return page, catalogProblem(err)
+
 	case "sessions.auto_approve.get":
 		if h.Controls == nil || h.Ledger == nil {
 			return nil, &Problem{Code: "unavailable", Reason: "control_not_enabled"}
@@ -143,8 +159,8 @@ func (h Handler) dispatch(ctx context.Context, peer, method string, params json.
 		if json.Unmarshal(params, &input) != nil || input.Session == "" || len(input.Session) > 256 {
 			return nil, &Problem{Code: "invalid_request"}
 		}
-		enabled, err := h.Controls.AutoApprove(ctx, input.Session, nil)
-		return map[string]any{"session_id": input.Session, "enabled": enabled}, catalogProblem(err)
+		mode, err := h.Controls.AutoApprove(ctx, input.Session, nil)
+		return autoApproveOutcome(input.Session, mode), catalogProblem(err)
 
 	case "interaction.respond", "interaction.status", "messages.send", "messages.status", "sessions.create", "sessions.create.status", "sessions.auto_approve.set":
 		if h.Controls == nil || h.Ledger == nil {
@@ -153,6 +169,10 @@ func (h Handler) dispatch(ctx context.Context, peer, method string, params json.
 		return h.control(ctx, peer, method, params)
 	}
 	return nil, &Problem{Code: "invalid_request"}
+}
+
+func autoApproveOutcome(session string, mode AutoApproveMode) map[string]any {
+	return map[string]any{"session_id": session, "enabled": mode != AutoApproveOff, "scope": mode}
 }
 
 func catalogProblem(err error) *Problem {

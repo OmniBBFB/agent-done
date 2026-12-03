@@ -14,12 +14,28 @@ import (
 const maxTextBytes = 16 << 10
 
 type ApprovalDetails struct {
-	Kind    string `json:"kind"`
-	CWD     string `json:"cwd"`
-	Reason  string `json:"reason,omitempty"`
-	Command string `json:"command,omitempty"`
-	Changes string `json:"changes,omitempty"`
+	Kind     string `json:"kind"`
+	CWD      string `json:"cwd"`
+	Reason   string `json:"reason,omitempty"`
+	Command  string `json:"command,omitempty"`
+	Changes  string `json:"changes,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	Preview  string `json:"preview,omitempty"`
 }
+
+type ApprovalTextPage struct {
+	Text       string `json:"text"`
+	NextOffset *int   `json:"next_offset"`
+}
+
+type AutoApproveMode string
+
+const (
+	AutoApproveOff      AutoApproveMode = "off"
+	AutoApproveCommands AutoApproveMode = "commands"
+	AutoApproveAll      AutoApproveMode = "all"
+)
 
 type Question struct {
 	ID         string   `json:"id"`
@@ -47,10 +63,11 @@ type InteractionReply struct {
 
 type Controls interface {
 	Interactions(context.Context, string, string, int) (Page[Interaction], error)
+	ApprovalText(context.Context, string, string, int) (ApprovalTextPage, error)
 	Respond(context.Context, string, string, InteractionReply) (string, error)
 	InteractionStatus(context.Context, string, string) (string, error)
 	Start(context.Context, string, string, string, int64) (string, error)
-	AutoApprove(context.Context, string, *bool) (bool, error)
+	AutoApprove(context.Context, string, *AutoApproveMode) (AutoApproveMode, error)
 	CreateSession(context.Context) (string, error)
 }
 
@@ -79,6 +96,7 @@ type operation struct {
 	Text    string           `json:"text"`
 	Reply   InteractionReply `json:"response"`
 	Enabled *bool            `json:"enabled,omitempty"`
+	Scope   AutoApproveMode  `json:"scope,omitempty"`
 }
 
 func (o operation) identity(peer, kind string) []any {
@@ -98,7 +116,7 @@ func (h Handler) control(ctx context.Context, peer, method string, params json.R
 	if method == "sessions.auto_approve.set" {
 		kind = "auto_approve"
 	}
-	if kind != "auto_approve" && op.Enabled != nil {
+	if kind != "auto_approve" && (op.Enabled != nil || op.Scope != "") {
 		return nil, invalid
 	}
 	if kind != "sessions" && op.Session == "" {
@@ -122,6 +140,9 @@ func (h Handler) control(ctx context.Context, peer, method string, params json.R
 		if op.Enabled == nil || op.Target != "" || op.Text != "" || !uuid.MatchString(op.Key) || op.Expires <= 0 {
 			return nil, invalid
 		}
+		if op.Scope != "" && (op.Scope != AutoApproveAll || !*op.Enabled) {
+			return nil, invalid
+		}
 	} else if op.Target != "" || !uuid.MatchString(op.Key) || op.Expires <= 0 ||
 		(!statusQuery && (strings.TrimSpace(op.Text) == "" || len(op.Text) > maxTextBytes)) {
 		return nil, invalid
@@ -137,8 +158,15 @@ func (h Handler) control(ctx context.Context, peer, method string, params json.R
 		}
 		return map[string]string{"status": status}, nil
 	}
-	if kind == "auto_approve" && (status == "enabled" || status == "disabled") {
-		return map[string]any{"session_id": op.Session, "enabled": status == "enabled"}, nil
+	if kind == "auto_approve" {
+		switch status {
+		case "disabled":
+			return autoApproveOutcome(op.Session, AutoApproveOff), nil
+		case "enabled":
+			return autoApproveOutcome(op.Session, AutoApproveCommands), nil
+		case "enabled_all":
+			return autoApproveOutcome(op.Session, AutoApproveAll), nil
+		}
 	}
 	return map[string]string{resultName: resultID, "status": status}, nil
 }
@@ -231,11 +259,21 @@ func (h Handler) runOperation(ctx context.Context, peer, kind string, op operati
 	case "interaction":
 		status, err = h.Controls.Respond(ctx, op.Session, op.Target, op.Reply)
 	case "auto_approve":
-		var enabled bool
-		enabled, err = h.Controls.AutoApprove(ctx, op.Session, op.Enabled)
-		status = "disabled"
-		if enabled {
+		mode := AutoApproveOff
+		if *op.Enabled {
+			mode = AutoApproveCommands
+			if op.Scope == AutoApproveAll {
+				mode = op.Scope
+			}
+		}
+		mode, err = h.Controls.AutoApprove(ctx, op.Session, &mode)
+		switch mode {
+		case AutoApproveOff:
+			status = "disabled"
+		case AutoApproveCommands:
 			status = "enabled"
+		case AutoApproveAll:
+			status = "enabled_all"
 		}
 	case "sessions":
 		var session string

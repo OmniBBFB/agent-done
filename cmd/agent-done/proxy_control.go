@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OmniBBFB/agent-done/internal/remote"
 	"github.com/gorilla/websocket"
@@ -27,7 +28,8 @@ type proxyRequest struct {
 	Intent      string
 	Text        string
 	Expires     int64
-	Enabled     *bool
+	Mode        *remote.AutoApproveMode
+	Offset      int
 }
 
 type proxyResult struct {
@@ -35,16 +37,22 @@ type proxyResult struct {
 	History *remote.Page[remote.HistoryItem]
 	Status  string
 	Problem *remote.Problem
-	Enabled *bool
+	Mode    remote.AutoApproveMode
+	Text    *remote.ApprovalTextPage
 }
 
 type proxyCard struct {
 	session string
 	turn    string
+	item    string
 	rpc     any
 	card    remote.Interaction
 	status  string
+	text    string
+	denial  string
 }
+
+type approvalItemKey struct{ session, turn, item string }
 
 type proxyTurn struct {
 	session string
@@ -62,6 +70,7 @@ type proxyControl struct {
 	desktopStarts map[string]string
 	phoneStarts   map[string]string
 	phoneCalls    map[string]proxyTurn
+	approvalItems map[approvalItemKey]map[string]any
 }
 
 func newProxyControl(observer *Observer, upstream *websocket.Conn) *proxyControl {
@@ -70,6 +79,7 @@ func newProxyControl(observer *Observer, upstream *websocket.Conn) *proxyControl
 		cards: make(map[string]*proxyCard), byRPC: make(map[string]*proxyCard),
 		active: make(map[string]string), desktopStarts: make(map[string]string),
 		phoneStarts: make(map[string]string), phoneCalls: make(map[string]proxyTurn),
+		approvalItems: make(map[approvalItemKey]map[string]any),
 	}
 }
 
@@ -90,17 +100,20 @@ func (o *Observer) tracks(session string) bool {
 }
 
 // The proxy serializes mode changes and request handling with its writer mutex.
-func (o *Observer) approvalMode(session string, enabled *bool) bool {
+func (o *Observer) approvalMode(session string, mode *remote.AutoApproveMode) remote.AutoApproveMode {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if enabled != nil {
-		if *enabled {
-			o.autoApprove[session] = true
-		} else {
+	if mode != nil {
+		if *mode == remote.AutoApproveOff {
 			delete(o.autoApprove, session)
+		} else {
+			o.autoApprove[session] = *mode
 		}
 	}
-	return o.autoApprove[session]
+	if current, exists := o.autoApprove[session]; exists {
+		return current
+	}
+	return remote.AutoApproveOff
 }
 
 func decodeRPC(raw []byte) map[string]any {
@@ -181,8 +194,7 @@ func (p *proxyControl) dispatch(ctx context.Context, request proxyRequest) proxy
 		if ctx.Err() != nil {
 			return rejected("unavailable")
 		}
-		enabled := p.observer.approvalMode(request.Session, request.Enabled)
-		return proxyResult{Enabled: &enabled}
+		return proxyResult{Mode: p.observer.approvalMode(request.Session, request.Mode)}
 	case "list":
 		cards := []remote.Interaction{}
 		for _, card := range p.cards {
@@ -214,21 +226,41 @@ func (p *proxyControl) dispatch(ctx context.Context, request proxyRequest) proxy
 			return rejected("unavailable")
 		}
 		return p.respond(card, request.Reply)
+	case "approval_text":
+		if card == nil || card.status != "pending" || card.text == "" {
+			return rejected("not_found")
+		}
+		offset := request.Offset
+		if offset < 0 || offset >= len(card.text) || !utf8.RuneStart(card.text[offset]) {
+			return rejected("invalid_request")
+		}
+		text, more := clipText(card.text[offset:], 32<<10)
+		page := &remote.ApprovalTextPage{Text: text}
+		if more {
+			next := offset + len(text)
+			page.NextOffset = &next
+		}
+		return proxyResult{Text: page}
 	default:
 		return rejected("invalid_request")
 	}
 }
 
 func (p *proxyControl) respond(card *proxyCard, reply remote.InteractionReply) proxyResult {
-	result, problem := codexInteractionResult(card.card, reply)
+	result, problem := codexInteractionResult(card.card, reply, card.denial)
 	if problem != nil {
 		return proxyResult{Problem: problem}
 	}
+	return p.submit(card, result)
+}
+
+func (p *proxyControl) submit(card *proxyCard, result any) proxyResult {
 	frame, err := json.Marshal(map[string]any{"id": card.rpc, "result": result})
 	if err != nil {
 		return rejected("invalid_request")
 	}
 	card.status = "unknown"
+	card.text = ""
 	if err := p.write(frame, websocket.TextMessage); err != nil {
 		p.upstream.Close()
 		return proxyResult{Status: card.status}
@@ -314,6 +346,7 @@ func (p *proxyControl) desktop(frame int, raw []byte) ([]byte, error) {
 					return nil, nil
 				}
 				card.status = "closed"
+				card.text = ""
 			}
 		} else if method == "turn/start" {
 			session := str(object(message["params"])["threadId"])
@@ -377,15 +410,31 @@ func (p *proxyControl) server(raw []byte) (owned bool) {
 	if session == "" {
 		session = str(params["thread_id"])
 	}
+	turn := str(params["turnId"])
+	if turn == "" {
+		turn = str(params["turn_id"])
+	}
 	switch method {
 	case "item/started", "item/completed":
-		if p.history != nil && p.observer.tracks(session) {
+		if p.observer.tracks(session) {
 			item := params["item"]
-			if method == "item/completed" || object(item)["type"] == "userMessage" {
+			fields := object(item)
+			key := approvalItemKey{session, turn, str(fields["id"])}
+			if method == "item/completed" {
+				delete(p.approvalItems, key)
+			} else if fields["type"] == "fileChange" || fields["type"] == "commandExecution" {
+				p.recordApprovalItem(key, fields)
+			}
+			if p.history != nil && (method == "item/completed" || fields["type"] == "userMessage") {
 				if p.history.record(item) && method == "item/started" {
 					p.observer.emit(Request{Op: "history_changed", Session: session})
 				}
 			}
+		}
+	case "item/fileChange/patchUpdated":
+		if p.observer.tracks(session) {
+			key := approvalItemKey{session, turn, str(params["itemId"])}
+			p.recordApprovalItem(key, map[string]any{"type": "fileChange", "changes": params["changes"]})
 		}
 	case "turn/started":
 		if turn := str(object(params["turn"])["id"]); turn != "" && session != "" {
@@ -401,13 +450,16 @@ func (p *proxyControl) server(raw []byte) (owned bool) {
 		for _, card := range p.byRPC {
 			if card.session == session && (card.turn == turn || card.turn == "" && active == turn) {
 				card.status = "closed"
+				card.text = ""
 			}
 		}
+		p.clearApprovalItems(session, turn)
 	case "thread/closed", "thread/archived", "thread/deleted":
 		p.finishTurn(session)
 	case "serverRequest/resolved":
 		if card := p.byRPC[rpcKey(params["requestId"])]; card != nil {
 			card.status = "closed"
+			card.text = ""
 		}
 	default:
 		if !hasID {
@@ -418,17 +470,17 @@ func (p *proxyControl) server(raw []byte) (owned bool) {
 			if card := p.byRPC[key]; card != nil {
 				return card.status != "pending"
 			}
-			if card, ok := codexInteraction(method, params, session); ok {
+			itemID := str(params["itemId"])
+			item := p.approvalItems[approvalItemKey{session, turn, itemID}]
+			if card, ok := codexInteraction(method, params, item, session); ok {
+				fullText := approvalSnapshot(&card)
 				encoded, err := json.Marshal(card)
 				if err == nil && len(encoded) <= 32<<10 {
-					turn := str(params["turnId"])
-					if turn == "" {
-						turn = str(params["turn_id"])
-					}
-					pending := &proxyCard{session: session, turn: turn, rpc: id, card: card, status: "pending"}
+					pending := &proxyCard{session: session, turn: turn, item: itemID, rpc: id, card: card,
+						status: "pending", text: fullText, denial: denialDecision(params)}
 					p.cards[card.ID], p.byRPC[key] = pending, pending
-					if autoApprovable(card, params) && p.observer.approvalMode(session, nil) {
-						p.respond(pending, remote.InteractionReply{Kind: "approval", Decision: "allow_once"})
+					if autoApprovable(method, params, card, p.observer.approvalMode(session, nil)) {
+						p.submit(pending, map[string]string{"decision": "accept"})
 						return true
 					}
 					return false
@@ -449,22 +501,77 @@ func (p *proxyControl) server(raw []byte) (owned bool) {
 	return false
 }
 
-func autoApprovable(card remote.Interaction, params map[string]any) bool {
-	if card.Kind != "approval" || card.CanApprove == nil || !*card.CanApprove {
+func (p *proxyControl) recordApprovalItem(key approvalItemKey, item map[string]any) {
+	if key.turn == "" || key.item == "" {
+		return
+	}
+	p.approvalItems[key] = item
+	if item["type"] != "fileChange" {
+		return
+	}
+	for _, pending := range p.byRPC {
+		if pending.session != key.session || pending.turn != key.turn || pending.item != key.item ||
+			pending.status != "pending" || pending.card.Details == nil || pending.card.Details.Kind != "file_change" {
+			continue
+		}
+		changes := fileChangeText(item["changes"])
+		previous := pending.card.Details.Changes
+		if pending.text != "" {
+			previous = pending.text
+		}
+		if changes == previous {
+			continue
+		}
+		// A reply to the previous card must not approve the updated patch.
+		delete(p.cards, pending.card.ID)
+		pending.card.ID = remote.NewID()
+		details := *pending.card.Details
+		details.Changes = changes
+		details.Preview = ""
+		pending.card.Details = &details
+		pending.text = approvalSnapshot(&pending.card)
+		p.cards[pending.card.ID] = pending
+		p.observer.emit(Request{Op: "request_open", Session: key.session, Turn: key.turn, Kind: "approval",
+			Connection: p.observer.connection, Key: p.observer.connection + ":" + rpcKey(pending.rpc)})
+	}
+}
+
+func autoApprovable(method string, params map[string]any, card remote.Interaction, mode remote.AutoApproveMode) bool {
+	if mode == remote.AutoApproveOff || !offersApprovalDecision(params, "accept") {
 		return false
 	}
-	// New Codex versions distinguish commands from terminal input and
-	// checkpoints that require a fresh human decision.
-	kind := params["kind"]
-	return kind == nil || kind == "command"
+	switch method {
+	case fileApproval:
+		return mode == remote.AutoApproveAll
+	case commandApproval:
+		if !ordinaryCommand(params) {
+			return false
+		}
+		if mode == remote.AutoApproveAll {
+			return true
+		}
+		return card.Details.Kind == "command" && *card.CanApprove && strings.TrimSpace(card.Details.CWD) != ""
+	default:
+		return false
+	}
+}
+
+func (p *proxyControl) clearApprovalItems(session, turn string) {
+	for key := range p.approvalItems {
+		if key.session == session && (turn == "" || key.turn == turn) {
+			delete(p.approvalItems, key)
+		}
+	}
 }
 
 func (p *proxyControl) finishTurn(session string) {
+	p.clearApprovalItems(session, "")
 	delete(p.active, session)
 	delete(p.phoneStarts, session)
 	for _, card := range p.byRPC {
 		if card.session == session {
 			card.status = "closed"
+			card.text = ""
 		}
 	}
 }

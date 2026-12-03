@@ -81,13 +81,21 @@ Go 工作站返回本机 Agent Done 当前跟踪的存活会话，覆盖所有�
 公共字段为 `session_id`、`interaction_id` 和 `kind`。
 工作站知道期限时附上 `expires_at_ms`。手机以工作站的实际有效性判断为准。
 
-- `kind: "approval"` 附 `summary` 和 `can_approve`。可批准的命令或文件
-  操作同时给出 `details`，包括 `kind: "command"` 或 `"file_change"`、
-  `cwd`、可选 `reason`，以及 `command` 或 `changes` 文本。
-  工作站无法提供足够的审批明细时设置 `can_approve: false`。
+- `kind: "approval"` 附 `summary` 和 `can_approve`。可用的操作说明放在
+  `details`，含 `kind`、工作目录 `cwd`（未知时为空字符串）以及可选的
+  `reason`。命令 `command` 类型提供 `command` 文本，文件修改
+  `file_change` 类型提供可取得的 `changes` 文本，网络访问
+  `network` 类型提供 `host` 和 `protocol`。Codex 未提供一次性允许决定
+  或请求缺少可识别的审批对象时，工作站设置 `can_approve: false`。
 - `kind: "question"` 附 `questions`。每个问题包含 `id`、`text`、
   `options`（选项字符串数组）和 `allows_text`。选项和文本按问题 ID 回传。
   当前范围覆盖仍等待 RPC 响应的同步问题。
+
+长命令和文件变更可在 `details` 中返回 `preview` 代替正文。
+客户端通过 `interaction.approval_text` 读取完整内容，参数为
+`session_id`、`interaction_id` 和 UTF-8 字节偏移 `offset`，初始为 0。
+响应返回 `text` 和 `next_offset`，后者为 `null` 时结束。此查询仅在原
+交互仍待处理时有效。待审批的文件变更更新时，工作站用新的交互 ID 发布卡片。
 
 ### 提交与结果查询
 
@@ -132,7 +140,7 @@ Go 工作站返回本机 Agent Done 当前跟踪的存活会话，覆盖所有�
 是谁处理时使用 `closed`。转发失败或断线后，先从配对工作站查询与刷新，
 避免自动重发可能已经送达的批准。
 
-Go 工作站只向 `control_peers` 指定并已配对的设备公开待处理卡片和控制方法。它会转发具有完整工作目录和命令的审批、拒绝文件修改请求，以及回答阻塞且无密项的结构化提问。缺少可核对变更明细的文件修改只提供拒绝，异步问题、权限变更和密项继续由原桌面会话处理。工作站以写入原连接确认 `submitted`，以原请求关闭确认 `closed`。 [工作站配置](../docs/remote-relay.md#配置工作站)
+Go 工作站只向 `control_peers` 指定并已配对的设备公开待处理卡片和控制方法。它将命令、网络访问和文件修改的一次性决定交给原 Codex 请求，也可以回复阻塞且无密项的结构化提问。异步问题、权限变更和密项由原桌面会话处理。工作站以写入原连接确认 `submitted`，以原请求关闭确认 `closed`。 [工作站配置](../docs/remote-relay.md#配置工作站)
 
 ## 继续会话扩展
 
@@ -168,7 +176,7 @@ Go 工作站只向 `control_peers` 指定并已配对的设备公开待处理卡
 | `sessions.create` | `idempotency_key`、`expires_at_ms` |
 | `sessions.create.status` | 同一 `idempotency_key` 和 `expires_at_ms` |
 | `sessions.auto_approve.get` | `session_id` |
-| `sessions.auto_approve.set` | `session_id`、`enabled`、`idempotency_key`、`expires_at_ms` |
+| `sessions.auto_approve.set` | `session_id`、`enabled`、`idempotency_key`、`expires_at_ms`、可选 `scope` |
 
 新建操作在工作站用户的主目录创建一个空闲 Codex 会话。
 Agent Done 服务持有 Codex 连接和会话登记，手机离线时连接继续存在。
@@ -178,10 +186,13 @@ Agent Done 服务持有 Codex 连接和会话登记，手机离线时连接继�
 工作站在调用 Codex 之前持久登记意图。同一设备重试同一意图时返回原始
 会话 ID。同一幂等键与不同参数一起提交时返回 `conflict`。
 
-自动审批默认关闭，设置和查询正常返回 `{"session_id":"...","enabled":true}`
-或相应的 `false`。工作站按原连接和会话处置新出现的、按既有规则可批准的命令请求，
-每条只提交一次 `allow_once`。既有待处理卡片、网络授权、文件变更、
-权限请求、终端输入、需要人工确认的检查点和提问沿用原处理方式。
+自动审批默认关闭。设置和查询返回 `session_id`、`enabled` 和当前
+`scope`（`off`、`commands` 或 `all`）。启用时显式传入 `scope: "all"`
+以批准该会话后续的命令、网络访问和文件修改。启用时省略 `scope`
+沿用仅处理普通命令的行为，以匹配旧版客户端的确认范围。旧工作站的
+响应也可以省略 `scope`。每条请求只提交一次 `allow_once`。
+既有待处理卡片、单独的权限请求、终端输入、Codex 要求人工确认的检查点
+和提问需要单独处理。
 启用时需要唯一的控制连接。模式随原连接关闭或会话取消订阅而结束。
 设置意图同样使用有效期与幂等键。重放旧意图返回当时结果，
 不会把更新后的模式切回去。未确认的设置返回 `status: "unknown"`，

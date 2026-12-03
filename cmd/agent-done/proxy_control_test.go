@@ -149,30 +149,30 @@ func TestControlSendsNewTurnAndWaitsForCodexReceipt(t *testing.T) {
 
 func TestControlOnlyAllowsMatchingOptionsAndCompleteApprovalDetails(t *testing.T) {
 	question, ok := codexInteraction("item/tool/requestUserInput", decodeRPC([]byte(
-		`{"isBlocking":true,"questions":[{"id":"q1","question":"Which?", "options":[{"label":"A"}]}]}`)), "thread")
+		`{"isBlocking":true,"questions":[{"id":"q1","question":"Which?", "options":[{"label":"A"}]}]}`)), nil, "thread")
 	if !ok {
 		t.Fatal("valid blocking question omitted")
 	}
-	response, problem := codexInteractionResult(question, remote.InteractionReply{Kind: "answer", Answers: map[string][]string{"q1": {"A"}}})
+	response, problem := codexInteractionResult(question, remote.InteractionReply{Kind: "answer", Answers: map[string][]string{"q1": {"A"}}}, "")
 	encoded, _ := json.Marshal(response)
 	if problem != nil || string(encoded) != `{"answers":{"q1":{"answers":["A"]}}}` {
 		t.Fatalf("response = %s, %v", encoded, problem)
 	}
-	if _, problem := codexInteractionResult(question, remote.InteractionReply{Kind: "answer", Answers: map[string][]string{"q1": {"free text"}}}); problem == nil {
+	if _, problem := codexInteractionResult(question, remote.InteractionReply{Kind: "answer", Answers: map[string][]string{"q1": {"free text"}}}, ""); problem == nil {
 		t.Fatal("accepted a non-option response")
 	}
 	if _, ok := codexInteraction("item/tool/requestUserInput", decodeRPC([]byte(
-		`{"questions":[{"id":"secret","question":"Password", "isSecret":true}]}`)), "thread"); ok {
+		`{"questions":[{"id":"secret","question":"Password", "isSecret":true}]}`)), nil, "thread"); ok {
 		t.Fatal("exposed a secret question")
 	}
-	file, ok := codexInteraction("item/fileChange/requestApproval", map[string]any{}, "thread")
+	file, ok := codexInteraction(fileApproval, nil, nil, "thread")
 	if !ok {
 		t.Fatal("file request should offer a denial")
 	}
-	if _, problem := codexInteractionResult(file, remote.InteractionReply{Kind: "approval", Decision: "allow_once"}); problem == nil {
+	if _, problem := codexInteractionResult(file, remote.InteractionReply{Kind: "approval", Decision: "allow_once"}, "decline"); problem == nil {
 		t.Fatal("allowed an operation without a full preview")
 	}
-	if _, problem := codexInteractionResult(file, remote.InteractionReply{Kind: "approval", Decision: "deny"}); problem != nil {
+	if _, problem := codexInteractionResult(file, remote.InteractionReply{Kind: "approval", Decision: "deny"}, "decline"); problem != nil {
 		t.Fatal("did not allow rejecting the request")
 	}
 }
@@ -254,6 +254,103 @@ func TestControlHandlerRoutesThroughProxySocket(t *testing.T) {
 		t.Fatalf("status: %s", status)
 	}
 
+	command := "printf " + strings.Repeat("\\汉\n", 76000)
+	longCommand, err := json.Marshal(map[string]any{"id": 904, "method": commandApproval, "params": map[string]string{
+		"threadId": "thread", "turnId": "approval-turn", "command": command, "cwd": "/work",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.server(longCommand)
+	p.server([]byte(`{"id":902,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"approval-turn","networkApprovalContext":{"host":"example.test","protocol":"https"},"availableDecisions":["accept","cancel"]}}`))
+	p.server([]byte(`{"method":"item/started","params":{"threadId":"thread","turnId":"approval-turn","item":{"id":"file-1","type":"fileChange","changes":[{"path":"/work/note","kind":{"type":"add"},"diff":"hello"}]}}}`))
+	p.server([]byte(`{"id":903,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","turnId":"approval-turn","itemId":"file-1"}}`))
+
+	list = call("interactions.snapshot", map[string]any{"session_id": "thread"})
+	if err := json.Unmarshal(list, &listing); err != nil || len(listing.Result.Items) != 3 {
+		t.Fatalf("approval snapshot: %s %v", list, err)
+	}
+	approvals := make(map[string]remote.Interaction)
+	for _, approval := range listing.Result.Items {
+		if approval.CanApprove == nil || !*approval.CanApprove || approval.Details == nil {
+			t.Fatalf("cannot approve %+v", approval)
+		}
+		approvals[approval.Details.Kind] = approval
+	}
+	if approvals["network"].Details.Host != "example.test" || approvals["file_change"].Details.Changes != "新增 /work/note\nhello" {
+		t.Fatalf("network or file change preview: %+v", approvals)
+	}
+	oldPatch := approvals["file_change"]
+	p.server([]byte(`{"method":"item/fileChange/patchUpdated","params":{"threadId":"thread","turnId":"approval-turn","itemId":"file-1","changes":[{"path":"/work/note","kind":{"type":"add"},"diff":"updated"}]}}`))
+	list = call("interactions.snapshot", map[string]any{"session_id": "thread"})
+	if err := json.Unmarshal(list, &listing); err != nil || len(listing.Result.Items) != 3 {
+		t.Fatalf("updated approval snapshot: %s %v", list, err)
+	}
+	for _, approval := range listing.Result.Items {
+		if approval.Details.Kind == "file_change" {
+			approvals["file_change"] = approval
+		}
+	}
+	if newest := approvals["file_change"]; newest.ID == oldPatch.ID || newest.Details.Changes != "新增 /work/note\nupdated" {
+		t.Fatalf("updated patch = %+v", newest)
+	}
+	if result := p.dispatch(t.Context(), proxyRequest{Operation: "respond", Session: "thread", Interaction: oldPatch.ID,
+		Reply: remote.InteractionReply{Kind: "approval", Decision: "allow_once"}}); result.Status != "missing" {
+		t.Fatalf("old approval applied to new patch: %+v", result)
+	}
+	longCard := approvals["command"]
+	if longCard.Details.Command != "" || !strings.HasPrefix(command, longCard.Details.Preview) || longCard.Details.Preview == "" {
+		t.Fatalf("expected a preview for the long command: %+v", longCard.Details)
+	}
+	var complete strings.Builder
+	for offset := 0; ; {
+		raw := call("interaction.approval_text", map[string]any{"session_id": "thread", "interaction_id": longCard.ID, "offset": offset})
+		var result struct{ Result remote.ApprovalTextPage }
+		if err := json.Unmarshal(raw, &result); err != nil || result.Result.Text == "" {
+			t.Fatalf("approval page at %d: %.1000s %v", offset, raw, err)
+		}
+		complete.WriteString(result.Result.Text)
+		if result.Result.NextOffset == nil {
+			break
+		}
+		if *result.Result.NextOffset != complete.Len() {
+			t.Fatalf("offset = %d, assembled %d", *result.Result.NextOffset, complete.Len())
+		}
+		offset = *result.Result.NextOffset
+	}
+	if complete.String() != command {
+		t.Fatal("approval pages did not reproduce the original command")
+	}
+	if raw := call("interaction.approval_text", map[string]any{"session_id": "other", "interaction_id": longCard.ID}); !strings.Contains(string(raw), `"not_found"`) {
+		t.Fatalf("another session could read approval text: %s", raw)
+	}
+	for _, approval := range []struct {
+		kind string
+		id   int
+	}{
+		{"network", 902},
+		{"file_change", 903},
+		{"command", 904},
+	} {
+		card := approvals[approval.kind]
+		got := call("interaction.respond", map[string]any{"session_id": "thread", "interaction_id": card.ID, "idempotency_key": remote.NewID(),
+			"response": map[string]any{"kind": "approval", "decision": "allow_once"}})
+		if !strings.Contains(string(got), `"status":"submitted"`) {
+			t.Fatalf("approval reply: %s", got)
+		}
+		var frame struct {
+			ID     int
+			Result map[string]string
+		}
+		if err := fakeCodex.ReadJSON(&frame); err != nil || frame.ID != approval.id || frame.Result["decision"] != "accept" {
+			t.Fatalf("approval reached Codex as %+v, %v", frame, err)
+		}
+		resolved, _ := json.Marshal(map[string]any{"method": "serverRequest/resolved", "params": map[string]any{
+			"threadId": "thread", "requestId": approval.id,
+		}})
+		p.server(resolved)
+	}
+
 	params := map[string]any{"session_id": "thread", "idempotency_key": remote.NewID(),
 		"expires_at_ms": time.Now().Add(time.Minute).UnixMilli(), "text": "Report the test result"}
 	response := make(chan []byte, 1)
@@ -293,16 +390,16 @@ func TestAutoApproveOnlyAffectsNewEligibleRequestsInTheSelectedSession(t *testin
 		})
 		return raw
 	}
-	mode := func(enabled bool) {
+	mode := func(want remote.AutoApproveMode) {
 		t.Helper()
-		result := p.dispatch(t.Context(), proxyRequest{Operation: "auto_approve", Session: "thread", Enabled: &enabled})
-		if result.Enabled == nil || *result.Enabled != enabled {
+		result := p.dispatch(t.Context(), proxyRequest{Operation: "auto_approve", Session: "thread", Mode: &want})
+		if result.Mode != want {
 			t.Fatalf("mode = %+v", result)
 		}
 	}
 
 	p.server(request(1, "thread", "printf pending", false))
-	mode(true)
+	mode(remote.AutoApproveCommands)
 	auto := request(2, "thread", "printf approved", false)
 	if !p.server(auto) || !p.server(auto) {
 		t.Fatal("automatic replies must be handled at the proxy")
@@ -315,15 +412,35 @@ func TestAutoApproveOnlyAffectsNewEligibleRequestsInTheSelectedSession(t *testin
 		t.Fatalf("auto approval = %+v, %v", response, err)
 	}
 
-	p.server(request(3, "thread", "network operation", true))
+	if p.server(request(3, "thread", "network operation", true)) {
+		t.Fatal("the previous commands-only scope included networking")
+	}
+	mode(remote.AutoApproveAll)
+	for _, approval := range []struct {
+		id    int
+		frame []byte
+	}{
+		{9, request(9, "thread", "", true)},
+		{10, []byte(`{"id":10,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","turnId":"turn","itemId":"patch"}}`)},
+		{11, request(11, "thread", strings.Repeat("printf okay ", 10000), false)},
+	} {
+		if !p.server(approval.frame) {
+			t.Fatalf("approval %d not answered automatically", approval.id)
+		}
+		if err := codex.ReadJSON(&response); err != nil || response.ID != approval.id || response.Result["decision"] != "accept" {
+			t.Fatalf("auto approval = %+v, %v", response, err)
+		}
+	}
 	p.server([]byte(`{"id":6,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","command":"printf checkpoint","cwd":"/work","kind":"humanCommand"}}`))
+	p.server([]byte(`{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","kind":"writeStdin","command":"input"}}`))
+	p.server([]byte(`{"id":8,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","command":"printf limited","cwd":"/work","availableDecisions":["cancel"]}}`))
 	p.server(request(4, "other", "printf other", false))
-	mode(false)
+	mode(remote.AutoApproveOff)
 	p.server(request(5, "thread", "printf disabled", false))
 
 	own := p.dispatch(t.Context(), proxyRequest{Operation: "list", Session: "thread"})
 	other := p.dispatch(t.Context(), proxyRequest{Operation: "list", Session: "other"})
-	if len(own.Cards) != 4 || len(other.Cards) != 1 {
+	if len(own.Cards) != 6 || len(other.Cards) != 1 {
 		t.Fatalf("pending = %+v, %+v", own, other)
 	}
 	codex.SetReadDeadline(time.Now().Add(100 * time.Millisecond))

@@ -136,6 +136,7 @@ struct SessionCreationOutcome: Decodable {
 struct AutoApproveQuery: Encodable {
     let sessionId: String
     var enabled: Bool? = nil
+    var scope: String? = nil
     var idempotencyKey: String? = nil
     var expiresAtMs: Int64? = nil
 }
@@ -144,6 +145,7 @@ struct AutoApproveOutcome: Decodable {
     let sessionId: String
     let enabled: Bool?
     let status: String?
+    let scope: String?
 }
 
 struct MessageDraft: Codable, Sendable {
@@ -192,6 +194,9 @@ struct WireInteraction: Decodable {
         let reason: String?
         let command: String?
         let changes: String?
+        let host: String?
+        let `protocol`: String?
+        let preview: String?
     }
 
     let sessionId: String
@@ -202,6 +207,17 @@ struct WireInteraction: Decodable {
     let canApprove: Bool?
     let details: Details?
     let questions: [SessionQuestion]?
+}
+
+struct ApprovalTextQuery: Encodable {
+    let sessionId: String
+    let interactionId: String
+    let offset: Int
+}
+
+struct ApprovalTextPage: Decodable {
+    let text: String
+    let nextOffset: Int?
 }
 
 enum InteractionState: String, Decodable {

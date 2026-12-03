@@ -1,35 +1,29 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 
 	"github.com/OmniBBFB/agent-done/internal/remote"
 )
 
-func codexInteraction(method string, params map[string]any, session string) (remote.Interaction, bool) {
+const (
+	commandApproval = "item/commandExecution/requestApproval"
+	fileApproval    = "item/fileChange/requestApproval"
+)
+
+func codexInteraction(method string, params, item map[string]any, session string) (remote.Interaction, bool) {
 	card := remote.Interaction{Session: session, ID: remote.NewID()}
 	switch method {
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+	case commandApproval, fileApproval:
 		card.Kind = "approval"
-		card.Summary, _ = clipText(str(params["reason"]), 1024)
-		allow := false
-		card.CanApprove = &allow
-		if method == "item/fileChange/requestApproval" {
-			if card.Summary == "" {
-				card.Summary = "Codex 请求修改文件"
-			}
-			return card, true
-		}
-		if card.Summary == "" {
-			card.Summary = "Codex 请求执行命令"
-		}
-		command, cwd := str(params["command"]), str(params["cwd"])
-		if params["networkApprovalContext"] == nil && strings.TrimSpace(command) != "" &&
-			strings.TrimSpace(cwd) != "" && len(command) <= 4096 && len(cwd) <= 1024 {
-			allow = true
-			card.Details = &remote.ApprovalDetails{Kind: "command", Command: command, CWD: cwd}
-		}
+		card.Summary, card.Details = approvalDetails(method, params, item)
+		card.Details.Reason, _ = clipText(str(params["reason"]), 1024)
+		hasTarget := strings.TrimSpace(card.Details.Command) != "" || card.Details.Host != "" ||
+			(method == fileApproval && str(params["itemId"]) != "")
+		canApprove := offersApprovalDecision(params, "accept") && hasTarget
+		card.CanApprove = &canApprove
 		return card, true
 	case "item/tool/requestUserInput":
 		if params["isBlocking"] == false {
@@ -71,7 +65,126 @@ func codexInteraction(method string, params map[string]any, session string) (rem
 	return remote.Interaction{}, false
 }
 
-func codexInteractionResult(card remote.Interaction, reply remote.InteractionReply) (any, *remote.Problem) {
+func approvalDetails(method string, params, item map[string]any) (string, *remote.ApprovalDetails) {
+	if method == fileApproval {
+		details := &remote.ApprovalDetails{Kind: "file_change"}
+		if item["type"] == "fileChange" {
+			details.Changes = fileChangeText(item["changes"])
+		}
+		return "请求修改文件", details
+	}
+	if params["networkApprovalContext"] != nil {
+		context := object(params["networkApprovalContext"])
+		return "请求访问网络", &remote.ApprovalDetails{
+			Kind: "network", Host: strings.TrimSpace(str(context["host"])), Protocol: str(context["protocol"]),
+		}
+	}
+	details := &remote.ApprovalDetails{Kind: "command", Command: str(params["command"]), CWD: str(params["cwd"])}
+	if ordinaryCommand(params) && str(params["approvalId"]) == "" && item["type"] == "commandExecution" {
+		if details.Command == "" {
+			details.Command = str(item["command"])
+		}
+		if details.CWD == "" {
+			details.CWD = str(item["cwd"])
+		}
+	}
+	switch params["kind"] {
+	case "humanCommand":
+		return "命令需要人工确认", details
+	case "writeStdin":
+		return "请求向终端输入", details
+	default:
+		return "请求执行命令", details
+	}
+}
+
+func fileChangeText(raw any) string {
+	changes, _ := raw.([]any)
+	var entries []string
+	for _, value := range changes {
+		change := object(value)
+		path := str(change["path"])
+		if path == "" {
+			return ""
+		}
+		kind := object(change["kind"])
+		var label string
+		switch kind["type"] {
+		case "add":
+			label = "新增 "
+		case "delete":
+			label = "删除 "
+		case "update":
+			label = "修改 "
+			if move := str(kind["move_path"]); move != "" {
+				path += " → " + move
+				label = "移动 "
+			}
+		default:
+			return ""
+		}
+		entry := label + path
+		if diff := str(change["diff"]); diff != "" {
+			entry += "\n" + diff
+		}
+		entries = append(entries, entry)
+	}
+	return strings.Join(entries, "\n\n")
+}
+
+func ordinaryCommand(params map[string]any) bool {
+	return params["kind"] == nil || params["kind"] == "command"
+}
+
+func offersApprovalDecision(params map[string]any, decision string) bool {
+	decisions, explicit := params["availableDecisions"].([]any)
+	return !explicit || slices.Contains(decisions, any(decision))
+}
+
+func denialDecision(params map[string]any) string {
+	_, explicit := params["availableDecisions"].([]any)
+	if explicit {
+		if offersApprovalDecision(params, "decline") {
+			return "decline"
+		}
+		if offersApprovalDecision(params, "cancel") {
+			return "cancel"
+		}
+		return ""
+	}
+	if params["networkApprovalContext"] != nil {
+		return "cancel"
+	}
+	return "decline"
+}
+
+func approvalSnapshot(card *remote.Interaction) string {
+	details := card.Details
+	if details == nil {
+		return ""
+	}
+	for _, value := range []*string{&details.CWD, &details.Host, &details.Protocol} {
+		if preview, clipped := clipText(*value, 4096); clipped {
+			*value = preview + "…"
+		}
+	}
+	for _, value := range []*string{&details.Command, &details.Changes} {
+		if len(*value) > 16<<10 || len(*value) > 2048 && approvalCardSize(card) > 32<<10 {
+			preview, _ := clipText(*value, 2048)
+			full := *value
+			details.Preview, *value = preview, ""
+			return full
+		}
+	}
+	return ""
+}
+
+func approvalCardSize(card *remote.Interaction) int {
+	raw, _ := json.Marshal(card)
+	return len(raw)
+}
+
+func codexInteractionResult(card remote.Interaction, reply remote.InteractionReply, denial string) (any, *remote.Problem) {
 	invalid := &remote.Problem{Code: "invalid_request"}
 	switch card.Kind {
 	case "approval":
@@ -80,7 +193,10 @@ func codexInteractionResult(card remote.Interaction, reply remote.InteractionRep
 		}
 		switch reply.Decision {
 		case "deny":
-			return map[string]string{"decision": "decline"}, nil
+			if denial == "" {
+				return nil, &remote.Problem{Code: "forbidden"}
+			}
+			return map[string]string{"decision": denial}, nil
 		case "allow_once":
 			if card.CanApprove == nil || !*card.CanApprove {
 				return nil, &remote.Problem{Code: "forbidden"}

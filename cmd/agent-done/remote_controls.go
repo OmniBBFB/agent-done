@@ -101,6 +101,26 @@ func (c codexCatalog) InteractionStatus(ctx context.Context, session, interactio
 	return status, err
 }
 
+func (c codexCatalog) ApprovalText(ctx context.Context, session, interaction string, offset int) (remote.ApprovalTextPage, error) {
+	owner, status, err := c.interactionOwner(ctx, session, interaction)
+	if err != nil {
+		return remote.ApprovalTextPage{}, err
+	}
+	if status != "pending" {
+		return remote.ApprovalTextPage{}, &remote.Problem{Code: "not_found"}
+	}
+	result, err := callProxy(ctx, owner, proxyRequest{
+		Operation: "approval_text", Session: session, Interaction: interaction, Offset: offset,
+	})
+	if err != nil {
+		return remote.ApprovalTextPage{}, err
+	}
+	if result.Text == nil {
+		return remote.ApprovalTextPage{}, &remote.Problem{Code: "unavailable"}
+	}
+	return *result.Text, nil
+}
+
 func (c codexCatalog) interactionOwner(ctx context.Context, session, interaction string) (string, string, error) {
 	snapshot, err := c.snapshot()
 	if err != nil {
@@ -169,10 +189,10 @@ func (c codexCatalog) Start(ctx context.Context, session, intent, text string, e
 	return "", &remote.Problem{Code: "forbidden"}
 }
 
-func (c codexCatalog) AutoApprove(ctx context.Context, session string, enabled *bool) (bool, error) {
+func (c codexCatalog) AutoApprove(ctx context.Context, session string, mode *remote.AutoApproveMode) (remote.AutoApproveMode, error) {
 	snapshot, err := c.snapshot()
 	if err != nil {
-		return false, err
+		return remote.AutoApproveOff, err
 	}
 	for _, entry := range snapshot.Sessions {
 		if entry.ID != session {
@@ -181,34 +201,36 @@ func (c codexCatalog) AutoApprove(ctx context.Context, session string, enabled *
 		// Enabling must target a single live connection. When multiple
 		// connections exist, allow turning the mode off on each of them.
 		connections := controlConnections(entry)
-		if enabled != nil && *enabled {
+		if mode != nil && *mode != remote.AutoApproveOff {
 			connection := messageConnection(entry)
 			if connection == "" {
-				return false, &remote.Problem{Code: "unavailable"}
+				return remote.AutoApproveOff, &remote.Problem{Code: "unavailable"}
 			}
 			connections = []string{connection}
 		}
 		if len(connections) == 0 {
-			return false, &remote.Problem{Code: "unavailable"}
+			return remote.AutoApproveOff, &remote.Problem{Code: "unavailable"}
 		}
-		var current bool
+		current := remote.AutoApproveOff
 		var failures error
 		for _, connection := range connections {
 			result, err := callProxy(ctx, connection, proxyRequest{
-				Operation: "auto_approve", Session: session, Enabled: enabled,
+				Operation: "auto_approve", Session: session, Mode: mode,
 			})
-			if err == nil && result.Enabled == nil {
+			if err == nil && result.Mode == "" {
 				err = &remote.Problem{Code: "unavailable"}
 			}
 			if err != nil {
 				failures = errors.Join(failures, err)
 				continue
 			}
-			current = current || *result.Enabled
+			if result.Mode == remote.AutoApproveAll || current == remote.AutoApproveOff {
+				current = result.Mode
+			}
 		}
 		return current, failures
 	}
-	return false, &remote.Problem{Code: "not_found"}
+	return remote.AutoApproveOff, &remote.Problem{Code: "not_found"}
 }
 
 func (c codexCatalog) CreateSession(ctx context.Context) (string, error) {

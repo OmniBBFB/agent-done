@@ -64,6 +64,7 @@ struct ApprovalPrompt {
     var reason: String? = nil
     var directory: String? = nil
     let canApprove: Bool
+    var hasMore: Bool = false
 }
 
 struct Interaction: Identifiable {

@@ -107,17 +107,32 @@ actor RemoteSessionClient: SessionClient {
         try PairingVault.remove(creationStorage)
     }
 
-    func autoApprove(for session: String, enabled: Bool? = nil) async throws -> Bool {
+    func autoApprove(for session: String, enabled: Bool? = nil, includeNetworkAndFiles: Bool = false) async throws -> AutoApproveOutcome {
         let method = enabled == nil ? "sessions.auto_approve.get" : "sessions.auto_approve.set"
         var query = AutoApproveQuery(sessionId: session, enabled: enabled)
         if enabled != nil {
+            if enabled == true && includeNetworkAndFiles { query.scope = "all" }
             query.idempotencyKey = UUID().uuidString
             query.expiresAtMs = Int64((Date.now.timeIntervalSince1970 + 120) * 1000)
         }
         let outcome = try await connection.request(method, params: query, as: AutoApproveOutcome.self)
         guard outcome.sessionId == session else { throw WireError.invalidMessage }
-        if let enabled = outcome.enabled { return enabled }
+        if outcome.enabled != nil { return outcome }
         throw WireError.control(outcome.status ?? "unavailable")
+    }
+
+    func approvalText(session: String, interaction: String) async throws -> String {
+        var text = ""
+        var offset = 0
+        while true {
+            let query = ApprovalTextQuery(sessionId: session, interactionId: interaction, offset: offset)
+            let page = try await connection.request("interaction.approval_text", params: query, as: ApprovalTextPage.self)
+            text += page.text
+            guard let next = page.nextOffset else { return text }
+            let size = page.text.utf8.count
+            guard size > 0, next > offset, next - offset == size else { throw WireError.invalidMessage }
+            offset = next
+        }
     }
 
     private func newCreationIntent() throws -> SessionCreationIntent {
@@ -328,13 +343,23 @@ actor RemoteSessionClient: SessionClient {
             guard let summary = wire.summary, let canApprove = wire.canApprove else { return nil }
             let action: String?
             switch wire.details?.kind {
-            case "command": action = wire.details?.command
-            case "file_change": action = wire.details?.changes
+            case "command": action = wire.details?.command ?? wire.details?.preview
+            case "file_change": action = wire.details?.changes ?? wire.details?.preview
+            case "network":
+                let host = wire.details?.host
+                if let host, let proto = wire.details?.protocol, !proto.isEmpty {
+                    action = "\(host) (\(proto))"
+                } else {
+                    action = host
+                }
             default: action = nil
             }
+            let directory = wire.details?.cwd
+            let isFileChange = wire.details?.kind == "file_change"
             prompt = .approval(ApprovalPrompt(summary: summary, action: action, reason: wire.details?.reason,
-                                              directory: wire.details?.cwd,
-                                              canApprove: canApprove && action?.isEmpty == false && wire.details?.cwd.isEmpty == false))
+                                              directory: directory == "" ? nil : directory,
+                                              canApprove: canApprove && (isFileChange || action?.isEmpty == false),
+                                              hasMore: wire.details?.preview != nil))
         case "question":
             guard let questions = wire.questions, !questions.isEmpty,
                   Set(questions.map(\.id)).count == questions.count else { return nil }
