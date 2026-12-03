@@ -186,7 +186,8 @@ Agent Done 服务持有 Codex 连接和会话登记，手机离线时连接继�
 工作站在调用 Codex 之前持久登记意图。同一设备重试同一意图时返回原始
 会话 ID。同一幂等键与不同参数一起提交时返回 `conflict`。
 
-自动审批默认关闭。设置和查询返回 `session_id`、`enabled` 和当前
+自动审批默认关闭。通过 `agent-done codex --auto-approve` 启动时，
+该连接为新绑定的会话启用 `all`。设置和查询返回 `session_id`、`enabled` 和当前
 `scope`（`off`、`commands` 或 `all`）。启用时显式传入 `scope: "all"`
 以批准该会话后续的命令、网络访问和文件修改。启用时省略 `scope`
 沿用仅处理普通命令的行为，以匹配旧版客户端的确认范围。旧工作站的

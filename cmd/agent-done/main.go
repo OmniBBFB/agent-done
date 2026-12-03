@@ -303,6 +303,7 @@ func waybar(ctx context.Context) error {
 
 func usage() {
 	fmt.Println("用法: agent-done {codex|serve|waybar|jump|later|status|ack|doctor|install|remote}")
+	fmt.Printf("      agent-done codex [%s] [Codex 参数...]\n", autoApproveFlag)
 }
 
 func main() {
@@ -341,11 +342,7 @@ func main() {
 	case "remote":
 		err = runRemote(args[1:])
 	case "codex":
-		args = args[1:]
-		if len(args) > 0 && args[0] == "--" {
-			args = args[1:]
-		}
-		code, err = launchCodex(args)
+		code, err = launchCodex(args[1:])
 	case "serve", "waybar":
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		if args[0] == "serve" {

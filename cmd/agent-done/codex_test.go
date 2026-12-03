@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -57,5 +58,31 @@ func TestCodexArgsPreservesExplicitCWD(t *testing.T) {
 		if gotDefault != wantDefault {
 			t.Fatalf("unexpected cwd arguments: %v", result)
 		}
+	}
+}
+
+func TestParseCodexLaunchOptions(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want codexLaunchOptions
+		pass []string
+	}{
+		{name: "plain resume", args: []string{"resume", "--last"}, pass: []string{"resume", "--last"}},
+		{name: "opted-in resume", args: []string{autoApproveFlag, "resume", "--last"},
+			want: codexLaunchOptions{autoApprove: true}, pass: []string{"resume", "--last"}},
+		{name: "private server", args: []string{"--private-server", autoApproveFlag, "-c", "model=example"},
+			want: codexLaunchOptions{privateServer: true, autoApprove: true}, pass: []string{"-c", "model=example"}},
+		{name: "Codex argument value", args: []string{"-C", autoApproveFlag}, pass: []string{"-C", autoApproveFlag}},
+		{name: "wrapper separator", args: []string{"--", autoApproveFlag}, pass: []string{autoApproveFlag}},
+		{name: "Codex separator", args: []string{autoApproveFlag, "--", "--help"},
+			want: codexLaunchOptions{autoApprove: true}, pass: []string{"--", "--help"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options, args := parseCodexLaunchOptions(test.args)
+			if options != test.want || !slices.Equal(args, test.pass) {
+				t.Fatalf("launch options = %+v, forwarded arguments = %q", options, args)
+			}
+		})
 	}
 }

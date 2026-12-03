@@ -54,6 +54,7 @@ agent-done codex
 | --- | --- |
 | 启动 Codex 并指定项目目录 | `agent-done codex -C ~/app/my-project` |
 | 恢复已有会话 | `agent-done codex resume <会话 ID>` |
+| 启动并开启自动审批 | `agent-done codex --auto-approve` |
 | 查看会话状态 | `agent-done status` |
 | 跳到最早待查看的会话 | `agent-done jump` |
 | 将当前窗口的会话留到稍后查看 | `agent-done later` |
@@ -61,6 +62,8 @@ agent-done codex
 | 检查服务及桌面后端连接 | `agent-done doctor` |
 
 通过 `agent-done codex` 启动或恢复的会话才会登记，SSH 登录后也可以使用这个入口。已有的普通 Codex 会话可以先退出，再用上表命令恢复。有关联窗口的会话在窗口聚焦时自动清除提醒。无关联窗口的会话仍计入提醒，可以用 `agent-done ack --session <会话 ID>` 确认。
+
+`--auto-approve` 放在 Codex 参数之前，例如 `agent-done codex --auto-approve resume --last`。本次启动所连接的会话会自动单次批准 Codex 发出的命令执行、网络访问和文件修改请求。提问、单独的权限请求和人工确认检查点仍需手动处理。可在 iOS 会话详情里关闭该会话的自动审批。
 
 聚焦窗口唯一关联到一个活跃的 Codex 会话，且还有可跳转的 Done 项时，按 **Mod+M** 将当前会话加入 Later。Waybar 会显示 `LATER` 数量。重复按键保留原顺位。可跳转的 Done 项处理完后，Later 按标记顺序整批转入 Done，从 **Mod+N** 继续查看。离开窗口后手动切回也会清除对应标记。新出现的审批或提问会恢复普通提醒。
 

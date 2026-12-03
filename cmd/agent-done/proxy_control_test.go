@@ -448,3 +448,42 @@ func TestAutoApproveOnlyAffectsNewEligibleRequestsInTheSelectedSession(t *testin
 		t.Fatal("sent a duplicate or out-of-scope auto approval")
 	}
 }
+
+func TestLaunchAutoApproveAppliesOnBindAndAllowsTurningOff(t *testing.T) {
+	p, codex := controlFixture(t)
+	p.observer.autoApproveOnStart = true
+	const session = "resumed"
+	bind := func() {
+		t.Helper()
+		p.observer.observe([]byte(`{"id":1,"method":"thread/resume","params":{"threadId":"resumed"}}`), true)
+		p.server([]byte(`{"id":1,"result":{"thread":{"id":"resumed"}}}`))
+	}
+	bind()
+	query := proxyRequest{Operation: "auto_approve", Session: session}
+	if result := p.dispatch(t.Context(), query); result.Mode != remote.AutoApproveAll {
+		t.Fatalf("initial auto approval = %+v", result)
+	}
+	if result := p.dispatch(t.Context(), proxyRequest{Operation: "auto_approve", Session: "other"}); result.Mode != remote.AutoApproveOff {
+		t.Fatalf("already bound session auto approval = %+v", result)
+	}
+	if !p.server([]byte(`{"id":2,"method":"item/commandExecution/requestApproval","params":{"threadId":"resumed","networkApprovalContext":{"host":"example.test"}}}`)) {
+		t.Fatal("expected proxy to answer first eligible request")
+	}
+	var response struct {
+		ID     int
+		Result map[string]string
+	}
+	if err := codex.ReadJSON(&response); err != nil || response.ID != 2 || response.Result["decision"] != "accept" {
+		t.Fatalf("auto approval = %+v, %v", response, err)
+	}
+
+	off := remote.AutoApproveOff
+	query.Mode = &off
+	if result := p.dispatch(t.Context(), query); result.Mode != remote.AutoApproveOff {
+		t.Fatalf("disable auto approval = %+v", result)
+	}
+	bind()
+	if p.server([]byte(`{"id":3,"method":"item/commandExecution/requestApproval","params":{"threadId":"resumed","command":"printf ok","cwd":"/work"}}`)) {
+		t.Fatal("repeated binding restored auto approval after it was turned off")
+	}
+}

@@ -27,6 +27,8 @@ import (
 
 var hookEvents = []string{"SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "Interrupt"}
 
+const autoApproveFlag = "--auto-approve"
+
 func executable() string {
 	path, err := os.Executable()
 	if err != nil {
@@ -109,15 +111,16 @@ type RPCContext struct {
 }
 
 type Observer struct {
-	mu             sync.Mutex
-	connection     string
-	command        string
-	identity       func() Identity
-	emit           func(Request)
-	clientRequests map[string]RPCContext
-	serverRequests map[string]string
-	sessions       map[string]bool
-	autoApprove    map[string]remote.AutoApproveMode
+	mu                 sync.Mutex
+	connection         string
+	command            string
+	identity           func() Identity
+	emit               func(Request)
+	clientRequests     map[string]RPCContext
+	serverRequests     map[string]string
+	sessions           map[string]bool
+	autoApprove        map[string]remote.AutoApproveMode
+	autoApproveOnStart bool
 }
 
 func newObserver(identity func() Identity, emit func(Request)) *Observer {
@@ -169,6 +172,9 @@ func (o *Observer) server(message map[string]any) {
 		thread := object(object(message["result"])["thread"])
 		if threadID := str(thread["id"]); threadID != "" && trackableThread(context.method) && !context.internal {
 			identity := o.identity()
+			if o.autoApproveOnStart && !o.sessions[threadID] {
+				o.autoApprove[threadID] = remote.AutoApproveAll
+			}
 			o.sessions[threadID] = true
 			o.emit(Request{Op: "bind", Session: threadID, Connection: o.connection, Identity: &identity,
 				Title: str(thread["name"]), CWD: str(thread["cwd"])})
@@ -473,13 +479,33 @@ func ensureCodexDaemon(ctx context.Context, path, socket string) error {
 	return nil
 }
 
+type codexLaunchOptions struct {
+	privateServer bool
+	autoApprove   bool
+}
+
+func parseCodexLaunchOptions(args []string) (codexLaunchOptions, []string) {
+	var options codexLaunchOptions
+	if len(args) > 0 && args[0] == "--" {
+		return options, args[1:]
+	}
+	for i, arg := range args {
+		switch arg {
+		case "--private-server":
+			options.privateServer = true
+		case autoApproveFlag:
+			options.autoApprove = true
+		default:
+			return options, args[i:]
+		}
+	}
+	return options, nil
+}
+
 func launchCodex(args []string) (int, error) {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
 	defer stopSignals()
-	privateServer := len(args) > 0 && args[0] == "--private-server"
-	if privateServer {
-		args = args[1:]
-	}
+	options, args := parseCodexLaunchOptions(args)
 	path, err := exec.LookPath("codex")
 	if err != nil {
 		return 1, errors.New("PATH 中没有 codex")
@@ -508,12 +534,12 @@ func launchCodex(args []string) (int, error) {
 		}
 	} else {
 		fmt.Fprintf(os.Stderr, "agent-done：提醒暂不可用（%v），继续启动 Codex。\n", serviceErr)
-		if !privateServer {
+		if !options.privateServer && !options.autoApprove {
 			return runChild(exec.CommandContext(ctx, path, args...), nil)
 		}
 	}
 	upstream := codexSocket()
-	if !privateServer {
+	if !options.privateServer {
 		if err := ensureCodexDaemon(ctx, path, upstream); err != nil {
 			return 1, err
 		}
@@ -526,14 +552,14 @@ func launchCodex(args []string) (int, error) {
 		return 1, err
 	}
 	defer os.RemoveAll(dir)
-	if privateServer {
+	if options.privateServer {
 		upstream = filepath.Join(dir, "server.sock")
 		stop, err := startPrivateCodexServer(ctx, path, upstream, args)
 		if err != nil {
 			return 1, err
 		}
 		defer stop()
-		if serviceErr != nil {
+		if serviceErr != nil && !options.autoApprove {
 			return runChild(exec.CommandContext(ctx, path, append([]string{"--remote", "unix://" + upstream}, args...)...), nil)
 		}
 	}
@@ -585,7 +611,9 @@ func launchCodex(args []string) (int, error) {
 		}
 		client, err := upgrader.Upgrade(w, r, nil)
 		if err == nil {
-			proxyConnection(ctx, client, upstream, newObserver(identity, emit))
+			observer := newObserver(identity, emit)
+			observer.autoApproveOnStart = options.autoApprove
+			proxyConnection(ctx, client, upstream, observer)
 		}
 	})}
 	go server.Serve(listener)
