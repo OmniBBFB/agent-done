@@ -69,7 +69,7 @@ func TestParseCodexLaunchOptions(t *testing.T) {
 		pass []string
 	}{
 		{name: "plain resume", args: []string{"resume", "--last"}, pass: []string{"resume", "--last"}},
-		{name: "opted-in resume", args: []string{autoApproveFlag, "resume", "--last"},
+		{name: "opted-in resume", args: []string{"--yolo", "resume", "--last"},
 			want: codexLaunchOptions{autoApprove: true}, pass: []string{"resume", "--last"}},
 		{name: "private server", args: []string{"--private-server", autoApproveFlag, "-c", "model=example"},
 			want: codexLaunchOptions{privateServer: true, autoApprove: true}, pass: []string{"-c", "model=example"}},

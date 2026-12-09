@@ -38,7 +38,7 @@ python3 tools/validate_desktop.py --backend niri --terminal kitty \
 | 日常交互，沿用工作站的共享 daemon 配置，包括普通 SSH 会话 | `agent-done codex` |
 | 临时使用一组 API 凭据、自定义 provider 或 API 端点，并让该进程在交互结束时退出 | `agent-done codex --private-server` |
 
-将 `--private-server` 和可选的 `--auto-approve` 放在 `codex` 后、Codex 参数之前。需要让独立 app-server 应用 `-c` 覆盖项时，将它们放在这些启动选项之后、提示词和 `resume` 等子命令之前。API 凭据由调用方通过环境变量提供。恢复已有会话时仍需满足 Codex 对该会话 provider 的要求。
+将 `--private-server` 和可选的 `--yolo` 放在 `codex` 后、Codex 参数之前。需要让独立 app-server 应用 `-c` 覆盖项时，将它们放在这些启动选项之后、提示词和 `resume` 等子命令之前。API 凭据由调用方通过环境变量提供。恢复已有会话时仍需满足 Codex 对该会话 provider 的要求。
 
 启动器为本次 TUI 创建独立的 app-server 子进程和临时 Unix socket，Agent Done 继续通过代理跟踪会话。TUI 结束时，启动器回收子进程并清理 socket。隔离范围是本次启动的进程和 socket，Codex 配置与历史仍由所用的 `CODEX_HOME` 决定。
 

@@ -27,7 +27,7 @@ import (
 
 var hookEvents = []string{"SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "Interrupt"}
 
-const autoApproveFlag = "--auto-approve"
+const autoApproveFlag = "--yolo"
 
 func executable() string {
 	path, err := os.Executable()
